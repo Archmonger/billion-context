@@ -690,7 +690,7 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
             // First write (fresh session, lazy-persist restore gap) or recovery
             // after a cap-drop. Measure BEFORE cloning so an over-cap history
             // pays one serialize, not clone + serialize.
-            const bytes = stableJson(original).length;
+            const bytes = stableJsonLength(original);
             if (cap > 0 && bytes > cap) dropOverCap();
             else {
                 session.pluginSnapshot = structuredClone(original);
@@ -710,7 +710,7 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
                 // tracked count on every request, and legacy records predate
                 // the count — measure them once into it.
                 const trackedBytes = typeof session.metadata.publicSnapshotBytes === "number" ? session.metadata.publicSnapshotBytes : undefined;
-                const bytes = trackedBytes ?? stableJson(prev).length;
+                const bytes = trackedBytes ?? stableJsonLength(prev);
                 if (trackedBytes === undefined) session.metadata.publicSnapshotBytes = bytes;
                 if (cap > 0 && bytes > cap) dropOverCap();
                 if (trackedBytes === undefined || cap > 0 && bytes > cap) changed = true;
@@ -722,8 +722,8 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
                 // plus one separating comma), so no re-serialization is needed.
                 let bytes = typeof session.metadata.publicSnapshotBytes === "number"
                     ? session.metadata.publicSnapshotBytes
-                    : stableJson(prev).length;
-                for (let i = k; i < n; i++) bytes += stableJson(original[i]).length + 1;
+                    : stableJsonLength(prev);
+                for (let i = k; i < n; i++) bytes += stableJsonLength(original[i]) + (i === 0 ? 0 : 1);
                 if (cap > 0 && bytes > cap) dropOverCap();
                 else {
                     for (let i = k; i < n; i++) prev.push(structuredClone(original[i]));
@@ -734,7 +734,7 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
             } else {
                 // Replacement (compression rewrote the history, restart
                 // divergence): full rebuild, measured before cloning as above.
-                const bytes = stableJson(original).length;
+                const bytes = stableJsonLength(original);
                 if (cap > 0 && bytes > cap) dropOverCap();
                 else {
                     session.pluginSnapshot = structuredClone(original);
@@ -1342,17 +1342,90 @@ type ForkRequest = {
     driftFrom?: number;
 };
 
-function stableJson(value: unknown): string {
-    if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+function* stableJsonChunks(value: unknown): Generator<string> {
+    if (Array.isArray(value)) {
+        yield "[";
+        for (let i = 0; i < value.length; i++) {
+            if (i > 0) yield ",";
+            // Array.prototype.map skips holes; join renders them as empty slots.
+            if (i in value) yield* stableJsonChunks(value[i]);
+        }
+        yield "]";
+        return;
+    }
     if (value !== null && typeof value === "object") {
         const obj = value as Record<string, unknown>;
-        return `{${Object.keys(obj).filter((k) => obj[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(",")}}`;
+        const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
+        yield "{";
+        for (let i = 0; i < keys.length; i++) {
+            const key = keys[i]!;
+            if (i > 0) yield ",";
+            yield `${JSON.stringify(key)}:`;
+            yield* stableJsonChunks(obj[key]);
+        }
+        yield "}";
+        return;
     }
-    return JSON.stringify(value) ?? "null";
+    yield JSON.stringify(value) ?? "null";
+}
+
+/** Serialized UTF-16 length without materializing the canonical string. */
+function stableJsonLength(value: unknown): number {
+    let length = 0;
+    for (const chunk of stableJsonChunks(value)) length += chunk.length;
+    return length;
+}
+
+/** Compare canonical JSON streams without materializing either side. */
+function stableJsonEqual(a: unknown, b: unknown): boolean {
+    const left = stableJsonChunks(a);
+    const right = stableJsonChunks(b);
+    let leftChunk = "";
+    let rightChunk = "";
+    for (;;) {
+        if (leftChunk.length === 0) {
+            const next = left.next();
+            if (next.done) return rightChunk.length === 0 && right.next().done === true;
+            leftChunk = next.value;
+        }
+        if (rightChunk.length === 0) {
+            const next = right.next();
+            if (next.done) return false;
+            rightChunk = next.value;
+        }
+        const overlap = Math.min(leftChunk.length, rightChunk.length);
+        if (!leftChunk.startsWith(rightChunk.slice(0, overlap))) return false;
+        leftChunk = leftChunk.slice(overlap);
+        rightChunk = rightChunk.slice(overlap);
+    }
+}
+
+/** Serialized UTF-8 byte length without materializing the canonical string. */
+function stableJsonUtf8Bytes(value: unknown): number {
+    let bytes = 0;
+    for (const chunk of stableJsonChunks(value)) bytes += Buffer.byteLength(chunk, "utf8");
+    return bytes;
+}
+
+/** Test seam for the streaming canonical-size helpers. */
+export function _stableJsonLengthForTest(value: unknown): number {
+    return stableJsonLength(value);
+}
+
+/** Test seam for streaming canonical equality. */
+export function _stableJsonEqualForTest(a: unknown, b: unknown): boolean {
+    return stableJsonEqual(a, b);
+}
+
+/** Test seam for the streaming canonical UTF-8 byte counter. */
+export function _stableJsonUtf8BytesForTest(value: unknown): number {
+    return stableJsonUtf8Bytes(value);
 }
 
 function forkHash(value: unknown): string {
-    return createHash("sha256").update(stableJson(value), "utf8").digest("hex");
+    const hash = createHash("sha256");
+    for (const chunk of stableJsonChunks(value)) hash.update(chunk, "utf8");
+    return hash.digest("hex");
 }
 
 function forkOrderHash(messages: ForkIdentity[]): string {
@@ -1555,7 +1628,7 @@ function reconstructRawTailForFork(session: Session): CoreMessage[] | null {
     if (out.length !== expected.length) return reconMiss(session, "length-mismatch", `rows=${out.length} expected=${expected.length}`);
     for (let i = 0; i < out.length; i += 1) if (out[i]!.id !== expected[i]) return reconMiss(session, "id-mismatch", `index=${i}`);
     const cap = publicSnapshotCapBytes();
-    if (Buffer.byteLength(stableJson(out), "utf8") > cap) return reconMiss(session, "cap-exceeded");
+    if (stableJsonUtf8Bytes(out) > cap) return reconMiss(session, "cap-exceeded");
     reconMissGate.delete(session.id);
     return out;
 }
@@ -1941,7 +2014,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 if (legacy !== request.parentRevision) return forkReply(res, 409, { ok: false, code: "PARENT_REVISION_CONFLICT", error: "parent revision changed" });
             }
             const prefix = snapshot.orderedMessages.slice(0, request.branchPoint.messageCount);
-            if (prefix.length !== request.branchPoint.messageCount || forkOrderHash(request.orderedMessages) !== request.branchPoint.orderHash || stableJson(prefix) !== stableJson(request.orderedMessages)) return forkReply(res, 409, { ok: false, code: "BRANCH_POINT_CONFLICT", error: "ordered prefix/hash does not match parent" });
+            if (prefix.length !== request.branchPoint.messageCount || forkOrderHash(request.orderedMessages) !== request.branchPoint.orderHash || !stableJsonEqual(prefix, request.orderedMessages)) return forkReply(res, 409, { ok: false, code: "BRANCH_POINT_CONFLICT", error: "ordered prefix/hash does not match parent" });
             // #6262 principle 1 (msgid identity track): the byte check above is
             // final for the prefix AS CLAIMED (the client copies the parent's
             // identities verbatim, including the drift region). When the client
